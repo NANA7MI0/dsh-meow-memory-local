@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS span_ref(
   seq INTEGER NOT NULL,
   kind TEXT NOT NULL DEFAULT '',
   span_id INTEGER NOT NULL REFERENCES span(id) ON DELETE CASCADE,
+  ts INTEGER NOT NULL DEFAULT 0,
   UNIQUE(scope, session, seq));
 CREATE INDEX IF NOT EXISTS span_ref_span ON span_ref(span_id, id DESC);
 CREATE INDEX IF NOT EXISTS span_ref_scope ON span_ref(scope, id DESC);
@@ -107,6 +108,11 @@ export function openHistoryDb(path: string): DatabaseSync {
   const d = new DatabaseSync(path)
   d.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;')
   d.exec(SCHEMA)
+  // 老库迁移：span_ref 缺 ts 列就补上（加列不删数据；旧行的 ts=0 由 scripts/backfill-history-ts.mjs 回填）。
+  try {
+    const cols = d.prepare('PRAGMA table_info(span_ref)').all() as { name?: string }[]
+    if (!cols.some((c) => c.name === 'ts')) d.exec('ALTER TABLE span_ref ADD COLUMN ts INTEGER NOT NULL DEFAULT 0')
+  } catch { /* 迁移失败不拦读取：pruneSpans 有 try/catch 兜底 */ }
   return d
 }
 
@@ -127,24 +133,34 @@ export function closeHistoryDb(): void {
   dbPath = ''
 }
 
-/** 每个 scope 的 span 保留上限（照 soul store.js 的 MAX_SPANS_PER_SCOPE=60000），超出按 span_ref.id 剪最旧。 */
-export const MAX_SPANS_PER_SCOPE = 60000
+/** 每个 scope 的 span 硬上限（2026-12-27 实测检索 3 秒线后由用户拍板 50 万），超出按最旧剪。 */
+export const MAX_SPANS_PER_SCOPE = 500000
+/** 时间窗：只保留最近 30 天（按 span_ref.ts 的事件时间），更早的按时间删。 */
+export const HISTORY_RETENTION_DAYS = 30
+export const HISTORY_RETENTION_MS = HISTORY_RETENTION_DAYS * 24 * 60 * 60 * 1000
 let pruneTick = 0
 
-/** 剪枝：先删最旧的 span_ref，再回收没有 span_ref 引用的 span 与 span_fts（照 soul pruneSpans）。 */
-export function pruneSpans(d: DatabaseSync, scope: string, limit = MAX_SPANS_PER_SCOPE): number {
+/** 剪枝：① 按 30 天窗口删超期（ts>0 才算已知时间；ts=0 的不按时间删）；② 仍超硬上限时删最旧。最后回收无引用的 span / span_fts。 */
+export function pruneSpans(d: DatabaseSync, scope: string, limit = MAX_SPANS_PER_SCOPE, now = Date.now()): number {
+  let removed = 0
+  try {
+    removed += Number(d.prepare('DELETE FROM span_ref WHERE scope=? AND ts > 0 AND ts < ?').run(scope, now - HISTORY_RETENTION_MS).changes ?? 0)
+  } catch { /* 老库还没 ts 列：跳过按时间删 */ }
   const n = Number((d.prepare('SELECT COUNT(*) AS n FROM span_ref WHERE scope=?').get(scope) as { n?: number } | undefined)?.n ?? 0)
-  if (n <= limit) return 0
-  const cutoff = (d.prepare('SELECT id FROM span_ref WHERE scope=? ORDER BY id DESC LIMIT 1 OFFSET ?').get(scope, limit) as { id?: number } | undefined)?.id
-  if (cutoff === undefined) return 0
-  const removed = Number(d.prepare('DELETE FROM span_ref WHERE scope=? AND id<=?').run(scope, cutoff).changes ?? 0)
-  d.prepare('DELETE FROM span_fts WHERE rowid IN (SELECT id FROM span WHERE scope=? AND id NOT IN (SELECT span_id FROM span_ref WHERE scope=?))').run(scope, scope)
-  d.prepare('DELETE FROM span WHERE scope=? AND id NOT IN (SELECT span_id FROM span_ref WHERE scope=?)').run(scope, scope)
+  if (n > limit) {
+    const extra = n - limit
+    // ts=0（时间未知，如 session='manual'）排在最后再淘汰，不抢占有时间的最旧名额。
+    removed += Number(d.prepare('DELETE FROM span_ref WHERE id IN (SELECT id FROM span_ref WHERE scope=? ORDER BY (ts = 0) ASC, ts ASC, id ASC LIMIT ?)').run(scope, extra).changes ?? 0)
+  }
+  if (removed > 0) {
+    d.prepare('DELETE FROM span_fts WHERE rowid IN (SELECT id FROM span WHERE scope=? AND id NOT IN (SELECT span_id FROM span_ref WHERE scope=?))').run(scope, scope)
+    d.prepare('DELETE FROM span WHERE scope=? AND id NOT IN (SELECT span_id FROM span_ref WHERE scope=?)').run(scope, scope)
+  }
   return removed
 }
 
 /** 一次事件摄取：span（按 scope+hash 去重）+ span_ref（位置映射）+ span_ft + span_meta 水位，同一事务。 */
-export function ingestHistory(session: { id?: string; header?: { cwd?: string; origin?: string } }, event: { type?: string; seq?: number; data?: { source?: { kind?: string; plugin?: string }; message?: { source?: { kind?: string; plugin?: string } } } }): void {
+export function ingestHistory(session: { id?: string; header?: { cwd?: string; origin?: string } }, event: { type?: string; seq?: number; time?: number; data?: { source?: { kind?: string; plugin?: string }; message?: { source?: { kind?: string; plugin?: string } } } }): void {
   const t = event?.type ?? ''
   if (!HISTORY_KINDS.has(t)) return
   const sid = typeof session?.id === 'string' && session.id.length > 0 ? session.id : ''
@@ -163,6 +179,9 @@ export function ingestHistory(session: { id?: string; header?: { cwd?: string; o
   if (!text) return
   const seq = typeof event?.seq === 'number' && Number.isFinite(event.seq) ? event.seq : null
   if (seq === null) return
+  // 事件时间戳（毫秒）：30 天窗口按它删。事件没带 time 时退回写当前时间，保证 ts > 0。
+  const rawTime = typeof event?.time === 'number' && Number.isFinite(event.time) ? Math.trunc(event.time) : 0
+  const ts = rawTime > 0 ? rawTime : Date.now()
   const scope = gitContext(session).scope
   const h = sha256(text)
   const d = getHistoryDb()
@@ -181,9 +200,10 @@ export function ingestHistory(session: { id?: string; header?: { cwd?: string; o
         spanId, segment(text), scope, sid, seq,
       )
     }
-    d.prepare(`INSERT INTO span_ref(scope, session, seq, kind, span_id) VALUES (?,?,?,?,?)
-      ON CONFLICT(scope, session, seq) DO UPDATE SET kind = excluded.kind, span_id = excluded.span_id`).run(
-      scope, sid, seq, t, spanId,
+    d.prepare(`INSERT INTO span_ref(scope, session, seq, kind, span_id, ts) VALUES (?,?,?,?,?,?)
+      ON CONFLICT(scope, session, seq) DO UPDATE SET kind = excluded.kind, span_id = excluded.span_id,
+        ts = CASE WHEN excluded.ts > 0 THEN excluded.ts ELSE span_ref.ts END`).run(
+      scope, sid, seq, t, spanId, ts,
     )
     d.prepare(`INSERT INTO span_meta(scope, session, watermark) VALUES (?,?,?)
       ON CONFLICT(scope, session) DO UPDATE SET watermark = MAX(watermark, excluded.watermark)`).run(scope, sid, seq)
@@ -203,6 +223,8 @@ export interface HistoryHit {
   seq: number
   kind: string
   snippet: string
+  /** 命中了本次查询里的哪几个词 */
+  matched: string[]
 }
 
 const SNIPPET_MAX = 300
@@ -264,17 +286,20 @@ export function searchHistory(queries: string[], k = 5, preferSession: string | 
   if (list.length === 0) return []
   const limit = Math.max(1, Math.min(20, Math.trunc(Number(k) || 5)))
   const d = getHistoryDb()
-  const merged = new Map<number, { row: RawRow; hits: number }>()
+  const merged = new Map<number, { row: RawRow; hits: number; matched: string[] }>()
   for (const q of list) {
     for (const row of searchOne(d, q, limit * 2)) {
       const cur = merged.get(row.id)
-      if (cur === undefined) merged.set(row.id, { row, hits: 1 })
-      else cur.hits += 1
+      if (cur === undefined) merged.set(row.id, { row, hits: 1, matched: [q] })
+      else {
+        cur.hits += 1
+        if (!cur.matched.includes(q)) cur.matched.push(q)
+      }
     }
   }
   const ordered = [...merged.values()].sort((a, b) =>
     (b.hits - a.hits) || (kindRank(a.row.kind) - kindRank(b.row.kind)) || (b.row.seq - a.row.seq))
-  return ordered.slice(0, limit).map(({ row }) => {
+  return ordered.slice(0, limit).map(({ row, matched }) => {
     const pos = positionOf(d, row.id, preferSession)
     return {
       scope: row.scope,
@@ -282,6 +307,7 @@ export function searchHistory(queries: string[], k = 5, preferSession: string | 
       seq: pos.seq || row.seq,
       kind: pos.kind || row.kind,
       snippet: snippetOf(row.text),
+      matched,
     }
   })
 }

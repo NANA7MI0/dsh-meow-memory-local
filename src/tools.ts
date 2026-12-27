@@ -1288,7 +1288,9 @@ function historySearchTool(): ToolDefinition {
       }
       if (hits.length === 0) return { text: '历史索引里没有命中。可以换近义词再试，或用 memory_history_read 按 seq 读取。' };
       const lines = hits.map((h, i) =>
-        (i + 1) + '. [' + h.kind + '] seq=' + h.seq + ' session=' + h.session + '\n   ' + h.snippet);
+        (i + 1) + '. [' + h.kind + '] seq=' + h.seq + ' session=' + h.session
+        + ((h.matched && h.matched.length > 0) ? '\n   命中：' + h.matched.join('、') : '')
+        + '\n   ' + h.snippet);
       return { text: lines.join('\n') + '\n\n（用 memory_history_read(seq, session) 读回原文）' };
     },
   };

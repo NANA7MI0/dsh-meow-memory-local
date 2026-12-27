@@ -70,6 +70,28 @@ check('searchHistory 命中', hits.length === 2 && hits.every(h => h.snippet.inc
 hits = searchHistory(['软链'], 5)
 check('不存在的中文词不命中', hits.length === 0)
 
+// matched：记录命中了查询里哪几个词（两个词同时命中同一条时两个都在）
+const multi = searchHistory(['reasoning_offload', '已经处理了'], 5)
+check('matched 两个词都命中', multi.length > 0 && multi[0].matched.length === 2 && multi[0].matched.includes('reasoning_offload') && multi[0].matched.includes('已经处理了'))
+const single = searchHistory(['reasoning_offload'], 1)[0]
+check('matched 单词命中', Boolean(single) && single.matched.length === 1 && single.matched[0] === 'reasoning_offload')
+
+// ts：ingest 写 event.time；30 天窗口删超期、保留未超期
+const oldTime = Date.now() - 31 * 24 * 60 * 60 * 1000
+const freshTime = Date.now() - 24 * 60 * 60 * 1000
+ingestHistory(session, { ...userMsg(6, '很久以前的老消息 oldmsg-z'), time: oldTime })
+ingestHistory(session, { ...userMsg(7, '昨天的新消息 newmsg-y'), time: freshTime })
+{
+  const hdb = getHistoryDb()
+  const oldTs = hdb.prepare('SELECT ts FROM span_ref WHERE session=? AND seq=?').get('sess-A', 6)
+  const newTs = hdb.prepare('SELECT ts FROM span_ref WHERE session=? AND seq=?').get('sess-A', 7)
+  check('ingest 写入 event.time 作为 ts', Boolean(oldTs) && oldTs.ts === oldTime && Boolean(newTs) && newTs.ts === freshTime)
+  const r = pruneSpans(hdb, gitContext(session).scope, 500000)
+  const afterOld = hdb.prepare('SELECT COUNT(*) AS c FROM span_ref WHERE session=? AND seq=?').get('sess-A', 6).c
+  const afterNew = hdb.prepare('SELECT COUNT(*) AS c FROM span_ref WHERE session=? AND seq=?').get('sess-A', 7).c
+  check('30 天窗口删超期条目、保留 30 天内的', r >= 1 && afterOld === 0 && afterNew === 1)
+}
+
 // 读原文（经 span_ref 定位）
 const h = searchHistory(['已经处理了'], 1)[0]
 const rd = readHistory({ session: h.session, seq: h.seq, maxChars: 100 })

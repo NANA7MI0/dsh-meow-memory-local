@@ -26,6 +26,8 @@ import z from '@deepseek-ai/schemastery'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { execFile, type ChildProcess } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { backupMemoryDb, closeAllDbs, DB_IDLE_TTL_MS, getDb, LEVELS, memoryDbPath, sweepIdleDbs, withTempDb } from './db.js'
 import { parseModelSpec, REFLECT_DELEGATE_MARKER, REFLECT_DONE_DELEGATE_MARKER, DREAM_DELEGATE_MARKER, type AgentOptionsSpec } from './delegate.js'
 import { CONFIG_DEFAULTS } from './defaults.js'
@@ -2397,6 +2399,73 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
   }, 5 * 60_000)
   if (typeof dbSweepTimer === 'object' && dbSweepTimer !== null && typeof dbSweepTimer.unref === 'function') dbSweepTimer.unref()
   ctx.effect(() => () => clearInterval(dbSweepTimer))
+
+  // 3.6) 会话归档懒触发（soul 卸载后归档停了，这里补回）：每小时查一次，距上次归档超 24 小时就起子进程跑
+  //     scripts/export-archive.mjs（独立脚本，不加载宿主模块）。状态写 activeHomeDir()/archive-state.json。
+  //     子进程不阻塞引擎；dispose 时清定时器并杀子进程；失败记 lastError、1 小时内不重试。
+  const ARCHIVE_CHECK_MS = 60 * 60 * 1000
+  const ARCHIVE_EVERY_MS = 24 * 60 * 60 * 1000
+  let archiveChild: ChildProcess | null = null
+  let archiveDisposed = false
+  const archiveStatePath = (): string => join(activeHomeDir(), 'archive-state.json')
+  const readArchiveState = (): Record<string, unknown> => {
+    try {
+      const v: unknown = JSON.parse(readFileSync(archiveStatePath(), 'utf8'))
+      return (v !== null && typeof v === 'object') ? (v as Record<string, unknown>) : {}
+    } catch { return {} }
+  }
+  const patchArchiveState = (patch: Record<string, unknown>): void => {
+    try {
+      mkdirSync(activeHomeDir(), { recursive: true })
+      const next = { ...readArchiveState(), ...patch }
+      const tmp = archiveStatePath() + '.tmp-' + process.pid
+      writeFileSync(tmp, JSON.stringify(next, null, 2))
+      renameSync(tmp, archiveStatePath())
+    } catch { /* 写不进状态文件不影响归档本身 */ }
+  }
+  const maybeAutoArchive = (): void => {
+    try {
+      if (archiveDisposed || archiveChild !== null) return
+      const script = fileURLToPath(new URL('../scripts/export-archive.mjs', import.meta.url))
+      if (!existsSync(script)) return
+      const st = readArchiveState()
+      const now = Date.now()
+      const lastArchiveAt = typeof st.lastArchiveAt === 'number' ? st.lastArchiveAt : 0
+      if (now - lastArchiveAt < ARCHIVE_EVERY_MS) return
+      const lastAttemptAt = typeof st.lastAttemptAt === 'number' ? st.lastAttemptAt : 0
+      const lastError = typeof st.lastError === 'string' ? st.lastError : ''
+      if (lastError !== '' && now - lastAttemptAt < 60 * 60 * 1000) return
+      patchArchiveState({ lastAttemptAt: now })
+      const child = execFile(
+        process.execPath,
+        [script, '--home', activeHomeDir(), '--auto'],
+        { timeout: 20 * 60_000, maxBuffer: 4 * 1024 * 1024 },
+        (error) => {
+          archiveChild = null
+          if (archiveDisposed) return
+          if (error) {
+            patchArchiveState({ lastError: String(error.message || error).slice(0, 300) })
+            try { ctx.logger.warn(`meow-memory: 归档子进程失败：${String(error.message || error).slice(0, 160)}`) } catch { /* ignore */ }
+          }
+        },
+      )
+      archiveChild = child
+      if (typeof child.unref === 'function') child.unref()
+    } catch (error: unknown) {
+      try { ctx.logger.warn(`meow-memory: 归档触发失败（忽略）：${error instanceof Error ? error.message : String(error)}`) } catch { /* ignore */ }
+    }
+  }
+  const archiveTimer = setInterval(maybeAutoArchive, ARCHIVE_CHECK_MS)
+  if (typeof archiveTimer === 'object' && archiveTimer !== null && typeof archiveTimer.unref === 'function') archiveTimer.unref()
+  const archiveKickoff = setTimeout(maybeAutoArchive, 30_000)
+  if (typeof archiveKickoff === 'object' && archiveKickoff !== null && typeof archiveKickoff.unref === 'function') archiveKickoff.unref()
+  ctx.effect(() => () => {
+    archiveDisposed = true
+    clearInterval(archiveTimer)
+    clearTimeout(archiveKickoff)
+    try { archiveChild?.kill('SIGTERM') } catch { /* ignore */ }
+    archiveChild = null
+  })
 
   // 4) 会话列表"已 dream"图标数据面（仿 meow-eyes describe 路由，webServer 可选服务）：
   //    - GET /meow-memory/dreamed-sessions：全量快照（client 挂载/重连时拉一次）；

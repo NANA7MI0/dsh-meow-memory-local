@@ -6,7 +6,7 @@
 为 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）打造的跨会话记忆插件。
 
 > **本仓库来源**：本仓库是 [`NANA7MI0/dsh-meow-memory-local`](https://github.com/NANA7MI0/dsh-meow-memory-local)，基于 [`Phant0Meow/dsh-meow-memory`](https://github.com/Phant0Meow/dsh-meow-memory) **v0.37.0**（MIT，原 `LICENSE` 与版权声明保留）修改而来。
-> **本仓库的改动——整合 dsh-soul 到 meow-memory**：把 dsh-soul 的会话历史索引与检索并入 meow-memory（`src/history.ts`、`src/scope.ts`）；索引库放在 `~/.dsh-meow/history.db`（`span` / `span_ref` / `span_meta` / `span_fts`）；新增工具 `memory_history`（多词合并检索旧对话原文）与 `memory_history_read`（按 seq 读回原文）；`scripts/migrate-soul-history.mjs` 可幂等迁移 dsh-soul 的 span 索引（实测 57,126 条）；`session/event` 增量摄取新会话。详见 [CHANGELOG.md](CHANGELOG.md)。
+> **本仓库的改动——整合 dsh-soul 到 meow-memory**：把 dsh-soul 的会话历史索引与检索并入 meow-memory（`src/history.ts`、`src/scope.ts`）；索引库放在 `~/.dsh-meow/history.db`（`span` / `span_ref` / `span_meta` / `span_fts`）；新增工具 `memory_history`（多词合并检索旧对话原文）与 `memory_history_read`（按 seq 读回原文）；`scripts/migrate-soul-history.mjs` 可幂等迁移 dsh-soul 的 span 索引（实测 57,126 条）；`session/event` 增量摄取新会话。**0.38.4** 起：索引只保留最近 30 天（按事件时间）+ 硬上限 500000 条（`span_ref.ts`）；`memory_history` 输出带「命中：…」；恢复每日自动归档并把没归档的补齐（`scripts/export-archive.mjs`，懒触发每小时查、超 24 小时起子进程），另出思考链文件 `<日期>_<标题>.thinking.md`（真实用户消息 + 原文 reasoning）；`scripts/backfill-history-ts.mjs` 回填旧行的 ts。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 当前版本与 dsh 兼容范围见 [CHANGELOG.md](CHANGELOG.md)
 
