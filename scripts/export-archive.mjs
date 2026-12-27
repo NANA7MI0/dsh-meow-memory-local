@@ -8,7 +8,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import zlib from 'node:zlib'
+import { fileURLToPath } from 'node:url'
+import { decompressZstdAllFrames } from './zstd-frames.mjs'
 
 const argv = process.argv.slice(2)
 const flag = (f) => argv.includes(f)
@@ -56,7 +57,7 @@ function pickGeneration(dir) {
   }
   return best
 }
-function readText(file) { const buf = fs.readFileSync(file); return file.endsWith('.zstd') ? zlib.zstdDecompressSync(buf).toString('utf8') : buf.toString('utf8') }
+function readText(file) { const buf = fs.readFileSync(file); return file.endsWith('.zstd') ? decompressZstdAllFrames(buf).toString('utf8') : buf.toString('utf8') }
 function contentText(content) {
   if (!Array.isArray(content)) return ''
   return content.filter((c) => c && c.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n').trim()
@@ -200,6 +201,10 @@ export function exportAll(opts = {}) {
   return result
 }
 
+const invokedDirectly = (() => {
+  try { return fs.realpathSync(process.argv[1] || '') === fs.realpathSync(fileURLToPath(import.meta.url)) } catch { return false }
+})()
+if (invokedDirectly) {
 const t0 = Date.now()
 try {
   const r = exportAll({ full, sinceDays, dry })
@@ -213,4 +218,5 @@ try {
   writeState({ lastAttemptAt: t0, lastError: String(error?.message || error).slice(0, 200) })
   console.error('归档失败：' + String(error?.message || error))
   process.exit(1)
+}
 }

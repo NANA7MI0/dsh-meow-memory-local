@@ -74,9 +74,9 @@ II. As ferramentas de memória que você tem
 7. Arquivos-fonte pesquisáveis
 - As memórias ficam em SQLite (o caminho é impresso no fim da saída de memory_project); quando o memory_search não bastar, você pode consultar o banco de dados diretamente.
 - Quando o armazenamento de memória não tiver nada, pesquise nos logs brutos de conversa.
-  Logs brutos de conversa: $DSH_HOME/sessions/<workspace>/<session id>/session.jsonl.zstd — JSONL comprimido com Zstandard;
-  comando de uma linha com node:zlib no Node >= 22.13:
-  node -e "console.log(require('node:zlib').zstdDecompressSync(require('fs').readFileSync(process.argv[1])).toString())" <file>
+  Logs brutos de conversa: $DSH_HOME/sessions/<workspace>/<session id>/session.v4.jsonl.zstd — JSONL comprimido com Zstandard; pode ser um contêiner de vários frames (um único zstdDecompressSync só decodifica o primeiro frame e pula o resto).
+  Decodifique frame a frame com node:zlib no Node 24 e depois pesquise:
+  node -e "const fs=require('fs'),z=require('node:zlib'),b=fs.readFileSync(process.argv[1]),M=0xFD2FB528,out=[];let o=0;while(o<b.length){const s=o;if(b.readUInt32LE(o)!==M)throw Error('bad zstd magic');o+=4;const d=b.readUInt8(o++),sf=d>>>6,ss=(d&32)!==0,ck=(d&4)!==0,df=d&3;o+=(ss?0:1)+(df===3?4:df)+(sf===0?(ss?1:0):1<<sf);for(;;){const h=b.readUIntLE(o,3);o+=3;const lb=h&1,bt=(h>>>1)&3;if(bt===3)throw Error('reserved block');o+=bt===1?1:h>>>3;if(lb)break}if(ck)o+=4;out.push(z.zstdDecompressSync(b.subarray(s,o)))}console.log(Buffer.concat(out).toString())" <file>
 - Em particular, quando o usuário perguntar sobre um detalhe que a busca de memória não consegue encontrar, pegue a descrição do usuário mais quaisquer pistas relacionadas que você encontrou e vá pesquisar nos logs brutos de conversa.
 
 [Consolidando memória]

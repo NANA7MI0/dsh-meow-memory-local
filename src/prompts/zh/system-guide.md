@@ -74,9 +74,9 @@
 7. 可搜索源文件
 - 记忆数据存为 SQLite（路径具体见 memory_project 返回末尾说明）；memory_search 不好用时也可直接检索数据库。
 - 记忆库里找不到时可直接搜聊天记录原文。
-  聊天记录原文：$DSH_HOME/sessions/<工作区>/<会话id>/session.jsonl.zstd——Zstandard 压缩的 JSONL；
-  用 Node ≥22.13 的 node:zlib 一行解压搜索：
-  node -e "console.log(require('node:zlib').zstdDecompressSync(require('fs').readFileSync(process.argv[1])).toString())" <文件>
+  聊天记录原文：$DSH_HOME/sessions/<工作区>/<会话id>/session.v4.jsonl.zstd——Zstandard 压缩的 JSONL，可能是多帧容器（一次 zstdDecompressSync 只解第一帧，会漏掉后面全部事件）；
+  用 Node 24 的 node:zlib 按帧解压后再搜：
+  node -e "const fs=require('fs'),z=require('node:zlib'),b=fs.readFileSync(process.argv[1]),M=0xFD2FB528,out=[];let o=0;while(o<b.length){const s=o;if(b.readUInt32LE(o)!==M)throw Error('bad zstd magic');o+=4;const d=b.readUInt8(o++),sf=d>>>6,ss=(d&32)!==0,ck=(d&4)!==0,df=d&3;o+=(ss?0:1)+(df===3?4:df)+(sf===0?(ss?1:0):1<<sf);for(;;){const h=b.readUIntLE(o,3);o+=3;const lb=h&1,bt=(h>>>1)&3;if(bt===3)throw Error('reserved block');o+=bt===1?1:h>>>3;if(lb)break}if(ck)o+=4;out.push(z.zstdDecompressSync(b.subarray(s,o)))}console.log(Buffer.concat(out).toString())" <文件>
 - 尤其是，当用户问及细节信息，记忆搜不到，就参考用户描述和记忆里搜到的相关线索，直接去搜聊天记录原文。
 
 【整理记忆】

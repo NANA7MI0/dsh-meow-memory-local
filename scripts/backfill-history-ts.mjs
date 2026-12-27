@@ -5,8 +5,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import zlib from 'node:zlib'
 import { DatabaseSync } from 'node:sqlite'
+import { decompressZstdAllFrames } from './zstd-frames.mjs'
 
 const argv = process.argv.slice(2)
 const flag = (f) => argv.includes(f)
@@ -65,7 +65,7 @@ for (const r of rows) {
   const pick = pickGeneration(dir)
   if (!pick) { missingSession++; if (missList.length < 10) missList.push(session); continue }
   let txt
-  try { const buf = fs.readFileSync(pick.file); txt = pick.file.endsWith('.zstd') ? zlib.zstdDecompressSync(buf).toString('utf8') : buf.toString('utf8') } catch (e) { missingSession++; if (missList.length < 10) missList.push(session + ' (读失败)'); continue }
+  try { const buf = fs.readFileSync(pick.file); txt = pick.file.endsWith('.zstd') ? decompressZstdAllFrames(buf).toString('utf8') : buf.toString('utf8') } catch (e) { missingSession++; if (missList.length < 10) missList.push(session + ' (读失败)'); continue }
   const times = new Map()
   for (const line of txt.split('\n')) { if (!line) continue; let ev; try { ev = JSON.parse(line) } catch { continue } if (typeof ev.seq === 'number' && typeof ev.time === 'number') times.set(ev.seq, Math.trunc(ev.time)) }
   const pending = selStmt.all(r.scope, r.session)

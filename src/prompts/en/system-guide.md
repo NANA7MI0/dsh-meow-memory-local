@@ -74,9 +74,9 @@ II. The memory tools you have
 7. Searchable source files
 - Memories live in SQLite (the path is printed at the end of memory_project's output); when memory_search is not enough you can query the database directly.
 - When the memory store has nothing, search the raw chat logs.
-  Raw chat logs: $DSH_HOME/sessions/<workspace>/<session id>/session.jsonl.zstd — Zstandard-compressed JSONL;
-  one-liner with node:zlib on Node >= 22.13:
-  node -e "console.log(require('node:zlib').zstdDecompressSync(require('fs').readFileSync(process.argv[1])).toString())" <file>
+  Raw chat logs: $DSH_HOME/sessions/<workspace>/<session id>/session.v4.jsonl.zstd — Zstandard-compressed JSONL; it may be a multi-frame container (one zstdDecompressSync call only decodes the first frame and misses the rest).
+  Decode frame by frame with node:zlib on Node 24, then search:
+  node -e "const fs=require('fs'),z=require('node:zlib'),b=fs.readFileSync(process.argv[1]),M=0xFD2FB528,out=[];let o=0;while(o<b.length){const s=o;if(b.readUInt32LE(o)!==M)throw Error('bad zstd magic');o+=4;const d=b.readUInt8(o++),sf=d>>>6,ss=(d&32)!==0,ck=(d&4)!==0,df=d&3;o+=(ss?0:1)+(df===3?4:df)+(sf===0?(ss?1:0):1<<sf);for(;;){const h=b.readUIntLE(o,3);o+=3;const lb=h&1,bt=(h>>>1)&3;if(bt===3)throw Error('reserved block');o+=bt===1?1:h>>>3;if(lb)break}if(ck)o+=4;out.push(z.zstdDecompressSync(b.subarray(s,o)))}console.log(Buffer.concat(out).toString())" <file>
 - In particular, when the user asks about a detail that memory search cannot find, take the user's description plus whatever related clues you did find and go search the raw chat logs.
 
 [Consolidating memory]
